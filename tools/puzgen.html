@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Puzzle generator (dev tool)</title>
+<style>body{font:14px/1.4 -apple-system,sans-serif;background:#222;color:#eee;padding:16px}pre{white-space:pre-wrap;font-size:12px}</style>
+</head>
+<body>
+<h1>Puzzle generator</h1>
+<p>Plays Stockfish games in several workers and keeps positions where one side has a forced 2–5 move win. Results: <code>window.PZ</code> (also saved in localStorage "pz").</p>
+<div id="st"></div>
+<pre id="log"></pre>
+<script src="../mac/vendor/chess.js"></script>
+<script src="../prototype/openings.js"></script>
+<script>
+const SRC = 'https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js';
+const VAL = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+const U = (u) => ({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] });
+const rand = (a) => a[Math.floor(Math.random() * a.length)];
+const log = (s) => { const el = document.getElementById('log'); el.textContent = s + '\n' + el.textContent.slice(0, 6000); };
+window.PZ = JSON.parse(localStorage.getItem('pz') || '[]');
+const seen = new Set(PZ.map((p) => p.fen + p.first));
+// Merge in what is already saved on disk, so a fresh browser never overwrites it with less.
+const loaded = fetch('/tools/out/puzzles.json', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : [])).catch(() => []).then((disk) => {
+  disk.forEach((p) => { const k = p.fen + p.first; if (!seen.has(k)) { seen.add(k); PZ.push(p); } });
+  localStorage.setItem('pz', JSON.stringify(PZ));
+});
+let analyses = 0, games = 0;
+
+class Eng {
+  constructor() {
+    const blob = new Blob([`importScripts('${SRC}');`], { type: 'application/javascript' });
+    this.w = new Worker(URL.createObjectURL(blob));
+    this.cb = null;
+    this.w.onmessage = (e) => this.cb && this.cb(String(e.data));
+  }
+  send(c) { this.w.postMessage(c); }
+  init() { return new Promise((res) => { this.cb = (l) => { if (l === 'uciok') this.send('isready'); if (l === 'readyok') res(); }; this.send('uci'); }); }
+  // lines from the side to move's point of view: { uci, cp, mate, pv }
+  go(fen, depth, multipv) {
+    analyses++;
+    return new Promise((res) => {
+      const lines = [];
+      this.cb = (l) => {
+        if (l.startsWith('info') && l.includes(' pv ') && l.includes(' score ')) {
+          const mp = +(l.match(/ multipv (\d+)/) || [0, 1])[1];
+          const cp = l.match(/ score cp (-?\d+)/), mt = l.match(/ score mate (-?\d+)/);
+          const pv = l.split(' pv ')[1].trim().split(' ');
+          lines[mp - 1] = { uci: pv[0], cp: cp ? +cp[1] : (+mt[1] > 0 ? 10000 : -10000), mate: mt ? +mt[1] : null, pv };
+        } else if (l.startsWith('bestmove')) res(lines.filter(Boolean));
+      };
+      this.send('setoption name MultiPV value ' + multipv);
+      this.send('position fen ' + fen);
+      this.send('go depth ' + depth);
+    });
+  }
+}
+
+function material(g, c) { let s = 0; g.board().forEach((r) => r.forEach((p) => { if (p) s += (p.color === c ? 1 : -1) * VAL[p.type]; })); return s; }
+
+// After the blunder: does the side to move have a forced line of 2-4 only-moves?
+async function tryPuzzle(eng, fenBefore, blunder, evalBeforeBlunderer) {
+  const g = new Chess(fenBefore);
+  const bm = g.move(blunder); if (!bm) return null;
+  if (g.game_over()) return null;
+  const solver = g.turn();
+  if (-evalBeforeBlunderer > 200) return null; // solver was already clearly winning
+  const startFen = g.fen(), mat0 = material(g, solver);
+  const sol = []; let mate = null;
+  for (let k = 0; k < 6; k++) {
+    const a = await eng.go(g.fen(), 13, 2);
+    if (!a.length) break;
+    const b = a[0], s = a[1];
+    const winning = b.mate > 0 || b.cp >= 280;
+    if (!winning) break;
+    let unique;
+    if (b.mate > 0) {
+      if (k === 0) mate = b.mate;
+      if (b.mate === 1) unique = true; // any mate in one is accepted in the app
+      else unique = !s || !(s.mate > 0 && s.mate <= b.mate) ;
+      if (s && !(s.mate > 0) && s.cp > 400 && b.mate > 4) unique = false;
+    } else {
+      mate = null;
+      unique = !s || (k === 0 ? b.cp - s.cp >= 220 && s.cp < 300 : b.cp - s.cp >= 160 && s.cp < 340);
+    }
+    if (!unique) break;
+    sol.push(b.uci); g.move(U(b.uci));
+    if (g.in_checkmate()) return finish(true);
+    if (g.game_over()) return null;
+    const r = await eng.go(g.fen(), 12, 1);
+    if (!r.length) return null;
+    // material check: if the line stopped here, is the solver ahead after the best reply?
+    const gr = new Chess(g.fen()); gr.move(U(r[0].uci));
+    const gain = material(gr, solver) - mat0;
+    sol.push(r[0].uci); g.move(U(r[0].uci));
+    if (mate === null && gain >= 2) {
+      // keep going only while the next move is also forced; otherwise stop here
+      const nxt = await eng.go(g.fen(), 13, 2);
+      const nb = nxt[0], ns = nxt[1];
+      const forcedMore = nb && ns && (nb.mate > 0 ? !(ns.mate > 0 && ns.mate <= nb.mate) : nb.cp - ns.cp >= 160 && ns.cp < 340) && sol.length < 9;
+      if (!forcedMore) { sol.pop(); return finish(false); }
+    }
+  }
+  return null;
+
+  function finish(isMate) {
+    const n = Math.ceil(sol.length / 2);
+    if (n < 2 || n > 5) return null;
+    return { fen: fenBefore, first: blunder.from + blunder.to + (blunder.promotion || ''), sol, n, mate: isMate ? n : null };
+  }
+}
+
+async function runWorker(id) {
+  const eng = new Eng(); await eng.init();
+  eng.send('setoption name Hash value 32');
+  for (;;) {
+    games++;
+    const op = rand(OPENINGS), line = rand(op.lines), sans = line.m.split(' ');
+    const g = new Chess();
+    sans.slice(0, 6 + Math.floor(Math.random() * Math.max(1, sans.length - 5))).forEach((s) => g.move(s));
+    for (let ply = 0; ply < 90 && !g.game_over(); ply++) {
+      const fen = g.fen();
+      const a = await eng.go(fen, 9, 3);
+      if (!a.length) break;
+      if (Math.abs(a[0].cp) > 500) break; // game decided
+      if (Math.random() < 0.45) {
+        const moves = g.moves({ verbose: true }).filter((m) => !a.some((l) => l.uci === m.from + m.to + (m.promotion || '')));
+        if (moves.length) {
+          const cand = rand(moves);
+          const key = fen + cand.from + cand.to;
+          if (!seen.has(key)) {
+            seen.add(key);
+            const pz = await tryPuzzle(eng, fen, cand, a[0].cp);
+            if (pz && !(pz.n === 2 && PZ.filter((q) => q.n === 2).length >= EASY_CAP)) {
+              PZ.push(pz); localStorage.setItem('pz', JSON.stringify(PZ)); fetch('/save/puzzles.json', { method: 'POST', body: JSON.stringify(PZ) }).catch(() => {});
+              log(`[w${id}] ${pz.mate ? 'mate in ' + pz.mate : 'win, ' + pz.n + ' moves'}  ${pz.fen}  ${pz.first} ${pz.sol.join(' ')}`);
+            }
+          }
+        }
+      }
+      const ok = a.filter((l) => a[0].cp - l.cp <= 60);
+      const pick = rand(ok);
+      g.move(U(pick.uci));
+    }
+  }
+}
+
+function status() {
+  const by = [2, 3, 4, 5].map((n) => [n, PZ.filter((p) => p.n === n).length, PZ.filter((p) => p.n === n && p.mate).length]);
+  document.getElementById('st').textContent = `games ${games} · analyses ${analyses} · puzzles ${PZ.length} · ` + by.map(([n, c, m]) => `${n}-movers ${c} (${m} mates)`).join(' · ');
+  requestAnimationFrame(() => setTimeout(status, 1000));
+}
+// ?workers=N sets how many engines run (default: all cores but 3, at most 12);
+// ?easycap=N stops saving 2-move puzzles once there are N of them.
+const Q = new URLSearchParams(location.search);
+const N = Math.max(1, Math.min(14, +Q.get('workers') || Math.min(12, (navigator.hardwareConcurrency || 4) - 3)));
+const EASY_CAP = +Q.get('easycap') || Infinity;
+loaded.then(() => {
+  for (let i = 0; i < N; i++) runWorker(i);
+  status();
+  log(`started ${N} workers with ${PZ.length} puzzles already saved`);
+});
+</script>
+</body>
+</html>

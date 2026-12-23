@@ -1,0 +1,17 @@
+# macOS
+.DS_Store
+
+# Build output (rebuilt by mac/build.sh)
+mac/.build/
+mac/build/
+mac/dist/
+mac/release/
+*.zip
+
+# Local Claude Code settings
+.claude/settings.local.json
+
+# One-off scripts that patched app.js during development (already applied)
+tools/patch*.py
+tools/new_modes.part.js
+tools/add_sharp_lines.js
